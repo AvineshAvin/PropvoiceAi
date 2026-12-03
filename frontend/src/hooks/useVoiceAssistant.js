@@ -3,6 +3,79 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 const MAX_NO_SPEECH_RETRIES = 2;
 export const DEBUG_VOICE = true;
 
+const LEGACY_ROBOTIC_VOICE_HINTS = [
+  'ravi',
+  'heera',
+  'david',
+  'zira',
+  'mark',
+  'george',
+  'hazel',
+  'susan',
+  'richard',
+  'sean',
+  'linda',
+  'espeak',
+];
+
+const NATURAL_VOICE_HINTS = [
+  'natural',
+  'neural',
+  'online',
+  'google',
+  'neerja',
+  'prabhat',
+  'aria',
+  'jenny',
+  'ava',
+  'emma',
+  'andrew',
+  'samantha',
+  'daniel',
+  'karen',
+  'serena',
+];
+
+function scoreVoiceNaturalness(voice) {
+  const name = (voice.name || '').toLowerCase();
+  const lang = (voice.lang || '').toLowerCase();
+  let score = 0;
+
+  if (lang.startsWith('en')) score += 40;
+  if (lang === 'en-in') score += 20;
+  else if (lang === 'en-us' || lang === 'en-gb') score += 12;
+
+  if (NATURAL_VOICE_HINTS.some((hint) => name.includes(hint))) score += 100;
+  if (!voice.localService) score += 35;
+  if (LEGACY_ROBOTIC_VOICE_HINTS.some((hint) => name.includes(hint))) score -= 90;
+
+  return score;
+}
+
+function pickBestNaturalVoice(available) {
+  if (!available || available.length === 0) return null;
+  const english = available.filter((v) => (v.lang || '').toLowerCase().startsWith('en'));
+  const pool = english.length > 0 ? english : available;
+  return [...pool].sort((a, b) => scoreVoiceNaturalness(b) - scoreVoiceNaturalness(a))[0];
+}
+
+export function formatForNaturalSpeech(text) {
+  if (!text || typeof text !== 'string') return '';
+  return text
+    .replace(/\s*\(Demo\)\s*/gi, ' ')
+    .replace(/\boption\(s\)/gi, 'options')
+    .replace(/₹\s*(\d+(?:\.\d+)?)\s*(?:Cr|crore|crores)\b/gi, '$1 crore rupees')
+    .replace(/₹\s*(\d+(?:\.\d+)?)\s*(?:L|lac|lacs|lakh|lakhs)\b/gi, '$1 lakh rupees')
+    .replace(/₹\s*([\d,]+)/g, (_, n) => `${n.replace(/,/g, '')} rupees`)
+    .replace(/\b(\d+)\s*sq\.?\s*ft\.?/gi, '$1 square feet')
+    .replace(/\bBHK\b/g, 'B H K')
+    .replace(/\+91[\s-]?/g, '')
+    .replace(/[()|*_]+/g, ', ')
+    .replace(/\s*,\s*,+/g, ', ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 const CITY_ALIASES = {
   bangalore: 'Bangalore',
   bengaluru: 'Bangalore',
@@ -184,12 +257,12 @@ export function useVoiceAssistant({ onFinalTranscript } = {}) {
 
     const loadVoices = () => {
       const available = window.speechSynthesis.getVoices();
-      setVoices(available);
-      if (available.length > 0 && !selectedVoiceURI) {
-        const preferred =
-          available.find((v) => v.lang.includes('en-IN')) ||
-          available.find((v) => v.lang.startsWith('en')) ||
-          available[0];
+      const sorted = [...available].sort(
+        (a, b) => scoreVoiceNaturalness(b) - scoreVoiceNaturalness(a)
+      );
+      setVoices(sorted);
+      if (sorted.length > 0 && !selectedVoiceURI) {
+        const preferred = pickBestNaturalVoice(sorted);
         if (preferred) setSelectedVoiceURI(preferred.voiceURI);
       }
     };
@@ -411,21 +484,40 @@ export function useVoiceAssistant({ onFinalTranscript } = {}) {
       }
 
       window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate = speechRate;
-      const chosen = voices.find((v) => v.voiceURI === selectedVoiceURI);
-      if (chosen) utterance.voice = chosen;
+      const spokenText = formatForNaturalSpeech(text);
+      const sentences = spokenText
+        .split(/(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const chunks = sentences.length > 0 ? sentences : [spokenText];
+      const chosen = voices.find((v) => v.voiceURI === selectedVoiceURI) || pickBestNaturalVoice(voices);
 
-      utterance.onstart = () => setIsSpeaking(true);
-      utterance.onend = () => {
-        setIsSpeaking(false);
-        if ((continuousRef.current || isReprompt) && sttSupported) {
-          setTimeout(() => startListening(isReprompt), 300);
+      let index = 0;
+      const speakNext = () => {
+        if (mutedRef.current || index >= chunks.length) {
+          setIsSpeaking(false);
+          if ((continuousRef.current || isReprompt) && sttSupported && !mutedRef.current) {
+            setTimeout(() => startListening(isReprompt), 320);
+          }
+          return;
         }
+        const utterance = new SpeechSynthesisUtterance(chunks[index]);
+        utterance.rate = speechRate;
+        utterance.pitch = 1.0;
+        if (chosen) {
+          utterance.voice = chosen;
+          utterance.lang = chosen.lang;
+        }
+        utterance.onstart = () => setIsSpeaking(true);
+        utterance.onend = () => {
+          index += 1;
+          speakNext();
+        };
+        utterance.onerror = () => setIsSpeaking(false);
+        window.speechSynthesis.speak(utterance);
       };
-      utterance.onerror = () => setIsSpeaking(false);
 
-      window.speechSynthesis.speak(utterance);
+      speakNext();
     },
     [ttsSupported, speechRate, voices, selectedVoiceURI, sttSupported, startListening]
   );

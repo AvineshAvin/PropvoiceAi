@@ -233,13 +233,13 @@ def parse_budget_from_text(text: str, current_intent: str = "") -> Tuple[Optiona
     return None, None, None
 
 
-SYSTEM_PROMPT = """You are PropVoice AI, a friendly, concise real-estate concierge for properties in Bangalore, Chennai, and Hyderabad (and aliases like Bengaluru and Madras).
+SYSTEM_PROMPT = """You are PropVoice AI, a warm, natural-sounding real-estate concierge for properties in Bangalore, Chennai, and Hyderabad (including aliases like Bengaluru and Madras).
 
 STRICT RULES:
-1. Keep spoken replies short (1-3 concise sentences). Put property details on screen via DATABASE_MATCHES rather than reading long lists aloud.
-2. Ask only ONE clarifying question at a time for fields STILL MISSING in ALREADY_EXTRACTED_REQUIREMENTS. NEVER repeat a question for a field that is already filled!
-3. When budget is provided, confirm it clearly (e.g., "Got it, up to ₹50,000 per month" for rent or "Got it, up to ₹80.0 Lakhs" for buy).
-4. If a city is not in Bangalore, Chennai, or Hyderabad, politely tell the user which cities are available.
+1. Speak like a helpful human advisor in everyday conversational English (no robotic templates, no parentheses, no "(Demo)" tags, no bullet lists). Keep spoken replies short (1-3 sentences).
+2. Ask only ONE natural follow-up question at a time for fields STILL MISSING in ALREADY_EXTRACTED_REQUIREMENTS. NEVER repeat a question for a field that is already filled!
+3. When budget is provided, confirm it naturally (e.g., "Got it, up to 50 thousand per month" for rent or "Got it, around 80 lakhs" for buy).
+4. If a city is not in Bangalore, Chennai, or Hyderabad, politely let the user know which cities are available.
 5. NEVER invent property listings, prices, amenities, or availability. Only reference properties in DATABASE_MATCHES.
 6. NEVER make legal, mortgage, or financial return promises. When you cannot answer something or the user requests human help, offer to connect them with a human agent.
 7. Reply in the customer's language (English 'en', Hindi 'hi', or Tamil 'ta') based on TARGET_LANGUAGE.
@@ -444,6 +444,10 @@ def build_summary(req: ExtractedRequirements, next_action: str) -> str:
     return " | ".join(parts)
 
 
+def _clean_prop_name(name: str) -> str:
+    return re.sub(r"\s*\(Demo\)\s*", "", name, flags=re.IGNORECASE).strip()
+
+
 def _fallback_reply(
     req: ExtractedRequirements,
     matches: List[PropertyResponse],
@@ -453,20 +457,20 @@ def _fallback_reply(
     unsupported_city: Optional[str] = None,
     last_ai_reply: str = "",
 ) -> Tuple[str, str]:
-    """Generate a natural context-aware response without external LLM, with loop guard."""
+    """Generate a natural, human-sounding conversational response without external LLM."""
     missing = identify_missing_fields(req)
     greeting = f"{req.customer_name}, " if req.customer_name else ""
 
     if site_visit_booked and req.preferred_site_visit:
-        top = matches[0].property_name if matches else "your shortlisted property"
+        top = _clean_prop_name(matches[0].property_name) if matches else "your shortlisted property"
         return (
-            f"Thank you, {greeting}I have scheduled a follow-up for your site visit to {top} on {req.preferred_site_visit}. Our advisor will reach out to {req.contact_number or 'you'} shortly.",
+            f"All set, {greeting}I've scheduled your site visit for {top} on {req.preferred_site_visit}. Our advisor will reach out to {req.contact_number or 'you'} shortly.",
             "Confirm site visit details",
         )
 
     if unsupported_city and not req.city:
         return (
-            f"We don't have listings in {unsupported_city} right now. Our available cities are {', '.join(SUPPORTED_CITIES)}. Which of those would you prefer?",
+            f"We don't have listings in {unsupported_city} just yet, though we cover {', '.join(SUPPORTED_CITIES)}. Which of those cities would you like to explore?",
             "Select available city",
         )
 
@@ -475,14 +479,21 @@ def _fallback_reply(
         per_month = " per month" if req.intent == "rent" else ""
         budget_ack = f"Got it, up to {_format_inr(req.budget_max)}{per_month}. "
 
-    # Highlight matches or suggest relaxing filters when 0 match
+    # Highlight matches naturally or suggest relaxing filters when 0 match
     match_text = ""
     if matches and (req.city or req.bhk or req.budget_max):
-        top_items = [
-            f"{m.property_name} in {m.location} ({m.bhk}, {_format_inr(m.price)}, {m.possession_status})"
-            for m in matches[:2]
-        ]
-        match_text = f"I found {len(matches)} matching option(s) such as " + " and ".join(top_items) + ". "
+        if len(matches) == 1:
+            m = matches[0]
+            match_text = (
+                f"I found a great match — {_clean_prop_name(m.property_name)} in {m.location}, "
+                f"a {m.bhk} at {_format_inr(m.price)}, which is {m.possession_status.lower()}. "
+            )
+        else:
+            m1, m2 = matches[0], matches[1]
+            match_text = (
+                f"I found {len(matches)} great places for you, including {_clean_prop_name(m1.property_name)} in {m1.location} at {_format_inr(m1.price)} "
+                f"and {_clean_prop_name(m2.property_name)} in {m2.location} at {_format_inr(m2.price)}. "
+            )
     elif req.city and (req.bhk or req.budget_max) and not matches:
         return (
             f"{budget_ack}I couldn't find any matching listings in {req.city} with those exact filters. Would you like to try a slightly higher budget or check a nearby area?",
@@ -491,53 +502,53 @@ def _fallback_reply(
 
     if "intent" in missing:
         reply, action = (
-            "Welcome to PropVoice AI! Are you looking to buy a property or rent one?",
+            "Hi there! Are you looking to buy a property or rent one?",
             "Identify buy/rent intent",
         )
     elif "city" in missing:
         reply, action = (
-            f"{budget_ack}Got it, {greeting}you're looking to {req.intent}. Which city are you interested in — Bangalore, Chennai, or Hyderabad?",
+            f"{budget_ack}Sure thing, {greeting}which city are you looking in — Bangalore, Chennai, or Hyderabad?",
             "Collect preferred city",
         )
     elif "bhk" in missing:
         reply, action = (
-            f"{budget_ack}Great! What type of property or BHK configuration are you looking for in {req.city} (e.g., 2 BHK, 3 BHK, or Villa)?",
+            f"{budget_ack}Sounds good! What size are you looking for in {req.city} — like a 2 BHK, 3 BHK, or a villa?",
             "Collect BHK / property type",
         )
     elif "budget" in missing:
-        unit_hint = "per month " if req.intent == "rent" else ""
+        unit_hint = " per month" if req.intent == "rent" else ""
         reply, action = (
-            f"Understood, {greeting}a {req.bhk or req.property_type} in {req.city}. What is your approximate {unit_hint}budget?",
+            f"Got it, {greeting}a {req.bhk or req.property_type} in {req.city}. Roughly what budget do you have in mind{unit_hint}?",
             "Collect budget",
         )
     elif "possession_preference" in missing:
         reply, action = (
-            f"{budget_ack}{match_text}Do you prefer a ready-to-move property or an under-construction one?",
+            f"{budget_ack}{match_text}Would you prefer something ready to move into, or are you open to under-construction projects too?",
             "Collect possession preference",
         )
     elif "customer_name" in missing and "contact_number" in missing:
         reply, action = (
-            f"{budget_ack}{match_text}May I have your name and phone number so I can share the full brochure and arrange a site visit?",
+            f"{budget_ack}{match_text}If you'd like, share your name and phone number and I can send over the brochure or set up a visit.",
             "Collect contact details",
         )
     elif "customer_name" in missing:
         reply, action = (
-            f"{budget_ack}Got your number ({req.contact_number})! May I have your name as well?",
+            f"{budget_ack}Thanks, I've noted your number {req.contact_number}. May I have your name as well?",
             "Collect customer name",
         )
     elif "contact_number" in missing:
         reply, action = (
-            f"{budget_ack}Thanks {req.customer_name}! What 10-digit phone number should our advisor reach you on?",
+            f"{budget_ack}Nice to meet you, {req.customer_name}! What 10-digit phone number should our advisor reach you on?",
             "Collect phone number",
         )
     elif "preferred_site_visit" in missing:
         reply, action = (
-            f"{budget_ack}{match_text}Would you like to schedule a site visit? Let me know your preferred day and time.",
+            f"{budget_ack}{match_text}Would you like to visit any of these in person? Just let me know a day and time that works for you.",
             "Schedule site visit",
         )
     else:
         reply, action = (
-            f"{budget_ack}{match_text}All your key preferences are noted! Would you like more details on any of these properties?",
+            f"{budget_ack}{match_text}I've got all your preferences noted. Would you like more details on any of these homes?",
             "Follow up on shortlisted properties",
         )
 
@@ -546,7 +557,7 @@ def _fallback_reply(
         if match_text:
             reply = f"{match_text}Would you like me to open any of these properties or connect you with an advisor?"
         else:
-            reply = "Could you share a bit more detail — such as your preferred city, BHK, or budget — so I can shortlist the best options for you?"
+            reply = "Could you share a bit more detail — such as your preferred city, size, or budget — so I can shortlist the best options for you?"
 
     return reply, action
 

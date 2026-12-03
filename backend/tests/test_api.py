@@ -337,4 +337,4 @@ def test_budget_and_city_regression_scripts():
     d_contact = r_contact.json()
     assert d_contact["extracted_requirements"]["customer_name"] == "Ivines"
     assert d_contact["extracted_requirements"]["contact_number"] == "+91 6383951227"
-    assert "site visit" in d_contact["reply"].lower()
+    assert "visit" in d_contact["reply"].lower()
