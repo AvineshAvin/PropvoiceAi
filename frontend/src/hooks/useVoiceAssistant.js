@@ -239,6 +239,8 @@ export function useVoiceAssistant({ onFinalTranscript } = {}) {
   const lastConfidenceRef = useRef(1);
   const silenceTimerRef = useRef(null);
   const speakRef = useRef(null);
+  const activeUtteranceRef = useRef(null);
+  const speakSeqRef = useRef(0);
 
   onFinalRef.current = onFinalTranscript;
   continuousRef.current = continuousMode;
@@ -290,6 +292,8 @@ export function useVoiceAssistant({ onFinalTranscript } = {}) {
   }, [clearSilenceTimer]);
 
   const stopSpeaking = useCallback(() => {
+    speakSeqRef.current += 1;
+    activeUtteranceRef.current = null;
     if (!ttsSupported) return;
     window.speechSynthesis.cancel();
     setIsSpeaking(false);
@@ -315,11 +319,17 @@ export function useVoiceAssistant({ onFinalTranscript } = {}) {
       interimBufferRef.current = '';
 
       if (recognitionRef.current) {
+        const old = recognitionRef.current;
+        old.onstart = null;
+        old.onresult = null;
+        old.onerror = null;
+        old.onend = null;
         try {
-          recognitionRef.current.abort();
+          old.abort();
         } catch {
           // ignore
         }
+        recognitionRef.current = null;
       }
 
       lastConfidenceRef.current = 1;
@@ -345,14 +355,7 @@ export function useVoiceAssistant({ onFinalTranscript } = {}) {
           });
         }
 
-        if (unsureCity) {
-          setCityConfirmation({ city: unsureCity, transcript: normalized });
-          return;
-        }
-        if (lastConfidenceRef.current > 0 && lastConfidenceRef.current < 0.6) {
-          setLowConfidenceDraft(normalized);
-          return;
-        }
+        // Always send the recognized speech so the conversation never stalls
         onFinalRef.current?.(normalized);
       };
 
@@ -402,12 +405,13 @@ export function useVoiceAssistant({ onFinalTranscript } = {}) {
         const displayInterim = `${finalBufferRef.current} ${interimBufferRef.current}`.trim();
         setInterimTranscript(displayInterim);
 
-        // Wait ~1.1s after the user finishes speaking to capture full multi-clause sentences accurately
+        // Commit faster once a final phrase arrives, or after ~1.1s of silence on interim
         clearSilenceTimer();
         if (displayInterim) {
+          const delay = newlyFinal.trim() && !interim.trim() ? 550 : 1100;
           silenceTimerRef.current = setTimeout(() => {
             commitTranscript();
-          }, 1100);
+          }, delay);
         }
       };
 
@@ -483,7 +487,10 @@ export function useVoiceAssistant({ onFinalTranscript } = {}) {
         return;
       }
 
+      const seq = ++speakSeqRef.current;
+      const wasSpeaking = window.speechSynthesis.speaking || window.speechSynthesis.pending;
       window.speechSynthesis.cancel();
+
       const spokenText = formatForNaturalSpeech(text);
       const sentences = spokenText
         .split(/(?<=[.!?])\s+/)
@@ -491,33 +498,65 @@ export function useVoiceAssistant({ onFinalTranscript } = {}) {
         .filter(Boolean);
       const chunks = sentences.length > 0 ? sentences : [spokenText];
       const chosen = voices.find((v) => v.voiceURI === selectedVoiceURI) || pickBestNaturalVoice(voices);
+      const localFallbackVoice =
+        voices.find((v) => v.localService && (v.lang || '').toLowerCase().startsWith('en')) || null;
 
       let index = 0;
+      let usedFallbackVoice = false;
+
+      const finishSpeaking = () => {
+        if (seq !== speakSeqRef.current) return;
+        activeUtteranceRef.current = null;
+        setIsSpeaking(false);
+        if ((continuousRef.current || isReprompt) && sttSupported && !mutedRef.current) {
+          setTimeout(() => startListening(isReprompt), 320);
+        }
+      };
+
       const speakNext = () => {
-        if (mutedRef.current || index >= chunks.length) {
-          setIsSpeaking(false);
-          if ((continuousRef.current || isReprompt) && sttSupported && !mutedRef.current) {
-            setTimeout(() => startListening(isReprompt), 320);
-          }
+        if (seq !== speakSeqRef.current || mutedRef.current || index >= chunks.length) {
+          finishSpeaking();
           return;
         }
         const utterance = new SpeechSynthesisUtterance(chunks[index]);
+        activeUtteranceRef.current = utterance;
         utterance.rate = speechRate;
         utterance.pitch = 1.0;
-        if (chosen) {
-          utterance.voice = chosen;
-          utterance.lang = chosen.lang;
+        const voiceToUse = usedFallbackVoice ? localFallbackVoice : chosen;
+        if (voiceToUse) {
+          utterance.voice = voiceToUse;
+          utterance.lang = voiceToUse.lang;
+        } else {
+          utterance.lang = 'en-IN';
         }
-        utterance.onstart = () => setIsSpeaking(true);
+        utterance.onstart = () => {
+          if (seq === speakSeqRef.current) setIsSpeaking(true);
+        };
         utterance.onend = () => {
+          if (seq !== speakSeqRef.current) return;
           index += 1;
           speakNext();
         };
-        utterance.onerror = () => setIsSpeaking(false);
+        utterance.onerror = (err) => {
+          if (seq !== speakSeqRef.current) return;
+          // If an Online/Natural voice fails, retry once with local English voice
+          if (!usedFallbackVoice && localFallbackVoice && err?.error !== 'canceled' && err?.error !== 'interrupted') {
+            usedFallbackVoice = true;
+            speakNext();
+            return;
+          }
+          finishSpeaking();
+        };
         window.speechSynthesis.speak(utterance);
       };
 
-      speakNext();
+      if (wasSpeaking) {
+        setTimeout(() => {
+          if (seq === speakSeqRef.current) speakNext();
+        }, 50);
+      } else {
+        speakNext();
+      }
     },
     [ttsSupported, speechRate, voices, selectedVoiceURI, sttSupported, startListening]
   );
