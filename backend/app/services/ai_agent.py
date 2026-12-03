@@ -318,6 +318,51 @@ def _format_inr(amount: Optional[float]) -> str:
     return f"₹{int(amount):,}"
 
 
+def format_phone_for_speech(phone: str) -> str:
+    """Format '+91 6383951227' as '63839 51227' for clear voice readback."""
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) >= 10:
+        last10 = digits[-10:]
+        return f"{last10[:5]} {last10[5:]}"
+    return phone
+
+
+def parse_visit_datetime(text: str) -> Tuple[Optional[str], Optional[str]]:
+    """Extract (visit_date, visit_time) independently from natural spoken text."""
+    lower = text.lower()
+    visit_date: Optional[str] = None
+    visit_time: Optional[str] = None
+
+    date_match = re.search(
+        r"\b(day after tomorrow|tomorrow|today|this weekend|next weekend|saturday|sunday|monday|tuesday|wednesday|thursday|friday)\b",
+        lower,
+    )
+    if date_match:
+        visit_date = date_match.group(1).title()
+    else:
+        num_date = re.search(
+            r"\b(\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b",
+            lower,
+        )
+        if num_date:
+            visit_date = num_date.group(1).title()
+
+    time_match = re.search(
+        r"\b(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)|(?:at\s+)?\d{1,2}\s*o'?clock)\b",
+        lower,
+    )
+    if time_match:
+        raw_t = re.sub(r"^at\s+", "", time_match.group(1).strip(), flags=re.IGNORECASE)
+        raw_t = raw_t.replace(".", "").upper()
+        visit_time = raw_t
+    else:
+        tod_match = re.search(r"\b(morning|afternoon|evening)\b", lower)
+        if tod_match:
+            visit_time = tod_match.group(1).title()
+
+    return visit_date, visit_time
+
+
 def extract_requirements_rule_based(
     text: str,
     existing: Optional[ExtractedRequirements] = None,
@@ -404,9 +449,9 @@ def extract_requirements_rule_based(
     if phone_match:
         req.contact_number = f"+91 {phone_match.group(1)}"
 
-    # Customer name (stop before connectors like "and", "my", "phone", "number")
+    # Customer name (stop before connectors like "and", "my", "phone", "number", "mobile")
     name_match = re.search(
-        r"(?:my name is|i am|i'm|this is)\s+([a-zA-Z]+(?:\s+(?!and\b|my\b|phone\b|number\b|calling\b|looking\b)[a-zA-Z]+)?)",
+        r"(?:my name is|i am|i'm|this is|call me)\s+([a-zA-Z]+(?:\s+(?!and\b|my\b|phone\b|number\b|mobile\b|contact\b|calling\b|looking\b)[a-zA-Z]+)?)",
         text,
         re.IGNORECASE,
     )
@@ -415,13 +460,18 @@ def extract_requirements_rule_based(
         if candidate.lower() not in ("looking", "interested", "calling", "here", "trying", "ready"):
             req.customer_name = candidate.title()
 
-    # Site visit preference
-    visit_match = re.search(
-        r"\b(tomorrow|today|this weekend|saturday|sunday|monday|tuesday|wednesday|thursday|friday)(?:\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?",
-        lower,
-    )
-    if visit_match and any(w in lower for w in ("visit", "see", "tour", "schedule", "come", "available")):
-        req.preferred_site_visit = visit_match.group(0).strip().title()
+    # Visit date & time (parse independently so "Schedule for tomorrow" saves date and asks for time)
+    v_date, v_time = parse_visit_datetime(text)
+    if v_date:
+        req.visit_date = v_date
+    if v_time:
+        req.visit_time = v_time
+    if req.visit_date and req.visit_time:
+        req.preferred_site_visit = f"{req.visit_date} at {req.visit_time}"
+    elif req.visit_date and not req.preferred_site_visit:
+        req.preferred_site_visit = req.visit_date
+    elif req.visit_time and not req.preferred_site_visit:
+        req.preferred_site_visit = req.visit_time
 
     return req
 
@@ -454,18 +504,42 @@ def _fallback_reply(
     site_visit_booked: bool,
     *,
     budget_just_parsed: bool = False,
+    name_just_parsed: bool = False,
+    phone_just_parsed: bool = False,
+    date_just_parsed: bool = False,
+    time_just_parsed: bool = False,
     unsupported_city: Optional[str] = None,
     last_ai_reply: str = "",
+    user_message: str = "",
 ) -> Tuple[str, str]:
-    """Generate a natural, human-sounding conversational response without external LLM."""
+    """Generate a natural, strict sequential conversational response without repeating pitches."""
     missing = identify_missing_fields(req)
     greeting = f"{req.customer_name}, " if req.customer_name else ""
+    grouped_phone = format_phone_for_speech(req.contact_number)
+    selected_name = (
+        req.selected_property_name
+        or (_clean_prop_name(matches[0].property_name) if matches else "your shortlisted property")
+    )
+
+    # Check if user is politely wrapping up after booking confirmation
+    lower_msg = user_message.lower().strip()
+    if req.current_stage == "booking_confirmed" and any(
+        w in lower_msg for w in ("no", "nothing", "thank", "thanks", "bye", "that's all", "thats all", "nope", "all good")
+    ):
+        return (
+            f"You're welcome, {req.customer_name or 'there'}! We look forward to hosting you at {selected_name}. Have a wonderful day!",
+            "Conversation wrapped up",
+        )
 
     if site_visit_booked and req.preferred_site_visit:
-        top = _clean_prop_name(matches[0].property_name) if matches else "your shortlisted property"
+        req.current_stage = "booking_confirmed"
+        date_str = req.visit_date or req.preferred_site_visit
+        time_str = f" at {req.visit_time}" if req.visit_time and req.visit_time.lower() not in date_str.lower() else ""
         return (
-            f"All set, {greeting}I've scheduled your site visit for {top} on {req.preferred_site_visit}. Our advisor will reach out to {req.contact_number or 'you'} shortly.",
-            "Confirm site visit details",
+            f"Your site visit is scheduled and confirmed! Here are your details: {selected_name}, "
+            f"for {req.customer_name or 'you'}, phone {grouped_phone or 'on file'}, on {date_str}{time_str}. "
+            f"Is there anything else I can help you with?",
+            "Booking confirmed",
         )
 
     if unsupported_city and not req.city:
@@ -479,13 +553,21 @@ def _fallback_reply(
         per_month = " per month" if req.intent == "rent" else ""
         budget_ack = f"Got it, up to {_format_inr(req.budget_max)}{per_month}. "
 
-    # Highlight matches naturally or suggest relaxing filters when 0 match
+    # Introduce the matched property ONLY ONCE per session (never repeat on subsequent turns)
     match_text = ""
-    if matches and (req.city or req.bhk or req.budget_max):
+    already_introduced = bool(
+        req.introduced_property_id
+        and matches
+        and matches[0].property_id == req.introduced_property_id
+    )
+    if matches and (req.city or req.bhk or req.budget_max) and not already_introduced:
+        req.introduced_property_id = matches[0].property_id
+        req.selected_property_name = _clean_prop_name(matches[0].property_name)
+        selected_name = req.selected_property_name
         if len(matches) == 1:
             m = matches[0]
             match_text = (
-                f"I found a great match — {_clean_prop_name(m.property_name)} in {m.location}, "
+                f"I found a great match — {selected_name} in {m.location}, "
                 f"a {m.bhk} at {_format_inr(m.price)}, which is {m.possession_status.lower()}. "
             )
         else:
@@ -500,6 +582,16 @@ def _fallback_reply(
             "Suggest relaxing budget or area filter",
         )
 
+    # Confirm newly captured Name / Phone clearly before advancing
+    contact_ack = ""
+    if name_just_parsed and phone_just_parsed:
+        contact_ack = f"Thanks {req.customer_name}, I've noted your number {grouped_phone}. "
+    elif name_just_parsed:
+        contact_ack = f"Nice to meet you, {req.customer_name}! "
+    elif phone_just_parsed:
+        contact_ack = f"Got it, I've noted your number {grouped_phone}. "
+
+    # Stage 0: Collect missing search criteria
     if "intent" in missing:
         reply, action = (
             "Hi there! Are you looking to buy a property or rent one?",
@@ -522,42 +614,63 @@ def _fallback_reply(
             "Collect budget",
         )
     elif "possession_preference" in missing:
+        req.current_stage = "property_match"
         reply, action = (
             f"{budget_ack}{match_text}Would you prefer something ready to move into, or are you open to under-construction projects too?",
             "Collect possession preference",
         )
+    # Stage 2: Lead Capture (Name + 10-digit Phone)
     elif "customer_name" in missing and "contact_number" in missing:
+        req.current_stage = "lead_capture"
         reply, action = (
-            f"{budget_ack}{match_text}If you'd like, share your name and phone number and I can send over the brochure or set up a visit.",
+            f"{budget_ack}{match_text}If you'd like to schedule a visit or get the brochure, please share your name and 10-digit phone number.",
             "Collect contact details",
         )
     elif "customer_name" in missing:
+        req.current_stage = "lead_capture"
         reply, action = (
-            f"{budget_ack}Thanks, I've noted your number {req.contact_number}. May I have your name as well?",
+            f"{budget_ack}{contact_ack or f'Got your number {grouped_phone}. '}May I have your name as well?",
             "Collect customer name",
         )
     elif "contact_number" in missing:
+        req.current_stage = "lead_capture"
         reply, action = (
-            f"{budget_ack}Nice to meet you, {req.customer_name}! What 10-digit phone number should our advisor reach you on?",
+            f"{budget_ack}{contact_ack or f'Thanks {req.customer_name}! '}What 10-digit phone number should our advisor reach you on?",
             "Collect phone number",
         )
-    elif "preferred_site_visit" in missing:
-        reply, action = (
-            f"{budget_ack}{match_text}Would you like to visit any of these in person? Just let me know a day and time that works for you.",
-            "Schedule site visit",
-        )
+    # Stage 3: Visit Scheduling (Day AND Time)
+    elif not req.visit_date or not req.visit_time:
+        req.current_stage = "visit_scheduling"
+        if req.visit_date and not req.visit_time:
+            day_ack = f"Great, I've noted {req.visit_date}. " if date_just_parsed else ""
+            reply, action = (
+                f"{contact_ack}{day_ack}What time works best for you on {req.visit_date} — for example, 11 AM or 4 PM?",
+                "Collect visit time",
+            )
+        elif req.visit_time and not req.visit_date:
+            time_ack = f"Got it, {req.visit_time}. " if time_just_parsed else ""
+            reply, action = (
+                f"{contact_ack}{time_ack}Which day would you like to visit {selected_name}?",
+                "Collect visit date",
+            )
+        else:
+            reply, action = (
+                f"{budget_ack}{contact_ack}{match_text}Would you like to visit {selected_name} in person? Just let me know your preferred day and time.",
+                "Schedule site visit",
+            )
+    # Stage 4: Final Confirmation
     else:
+        req.current_stage = "booking_confirmed"
         reply, action = (
-            f"{budget_ack}{match_text}I've got all your preferences noted. Would you like more details on any of these homes?",
-            "Follow up on shortlisted properties",
+            f"Your site visit is scheduled and confirmed! Here are your details: {selected_name}, "
+            f"for {req.customer_name}, phone {grouped_phone}, on {req.visit_date} at {req.visit_time}. "
+            f"Is there anything else I can help you with today?",
+            "Booking confirmed",
         )
 
     # Loop guard: never repeat the exact same question twice in a row
     if last_ai_reply and reply.strip().lower() == last_ai_reply.strip().lower():
-        if match_text:
-            reply = f"{match_text}Would you like me to open any of these properties or connect you with an advisor?"
-        else:
-            reply = "Could you share a bit more detail — such as your preferred city, size, or budget — so I can shortlist the best options for you?"
+        reply = f"Could you confirm your preferred day and time to visit {selected_name}, or let me know if you'd like to check another property?"
 
     return reply, action
 
@@ -729,6 +842,10 @@ def run_conversational_agent(
         rule_req.budget_max is not None
         and rule_req.budget_max != base_req.budget_max
     )
+    name_just_parsed = bool(rule_req.customer_name and rule_req.customer_name != base_req.customer_name)
+    phone_just_parsed = bool(rule_req.contact_number and rule_req.contact_number != base_req.contact_number)
+    date_just_parsed = bool(rule_req.visit_date and rule_req.visit_date != base_req.visit_date)
+    time_just_parsed = bool(rule_req.visit_time and rule_req.visit_time != base_req.visit_time)
     preliminary_matches = recommend_properties(rule_req, limit=4)
 
     ai_mode = "fallback"
@@ -819,8 +936,13 @@ def run_conversational_agent(
                 final_matches,
                 site_visit_booked,
                 budget_just_parsed=budget_just_parsed,
+                name_just_parsed=name_just_parsed,
+                phone_just_parsed=phone_just_parsed,
+                date_just_parsed=date_just_parsed,
+                time_just_parsed=time_just_parsed,
                 unsupported_city=unsupported_city,
                 last_ai_reply=last_ai_reply,
+                user_message=user_message,
             )
         summary = build_summary(final_req, next_action)
     else:
@@ -830,8 +952,13 @@ def run_conversational_agent(
                 final_matches,
                 site_visit_booked,
                 budget_just_parsed=budget_just_parsed,
+                name_just_parsed=name_just_parsed,
+                phone_just_parsed=phone_just_parsed,
+                date_just_parsed=date_just_parsed,
+                time_just_parsed=time_just_parsed,
                 unsupported_city=unsupported_city,
                 last_ai_reply=last_ai_reply,
+                user_message=user_message,
             )
         if not summary:
             summary = build_summary(final_req, next_action or "Follow up with customer")

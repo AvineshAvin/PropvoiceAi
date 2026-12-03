@@ -19,6 +19,11 @@ class ExtractedRequirements(BaseModel):
     possession_preference: str = ""  # "Ready to Move" | "Under Construction" | ""
     contact_number: str = ""
     preferred_site_visit: str = ""
+    visit_date: str = ""
+    visit_time: str = ""
+    introduced_property_id: str = ""
+    selected_property_name: str = ""
+    current_stage: str = ""  # "property_match" | "lead_capture" | "visit_scheduling" | "booking_confirmed"
 
 
 class PropertyBase(BaseModel):

@@ -54,6 +54,11 @@ export default function VoiceAssistantPage() {
         const res = await agentApi.chat({
           message: trimmed,
           conversation_id: conversationId,
+          history: messages.slice(-10).map(({ role, content, timestamp }) => ({
+            role,
+            content,
+            timestamp,
+          })),
           current_requirements: Object.keys(requirements).length ? requirements : undefined,
         });
 

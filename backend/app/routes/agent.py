@@ -109,6 +109,34 @@ def _process_chat_turn(payload: AgentChatRequest) -> AgentChatResponse:
     )
 
     final_req: ExtractedRequirements = agent_out["extracted_requirements"]
+    if (
+        not site_visit_booked
+        and existing_req.current_stage != "booking_confirmed"
+        and final_req.current_stage == "booking_confirmed"
+        and final_req.customer_name
+        and final_req.contact_number
+        and final_req.visit_date
+        and final_req.visit_time
+    ):
+        top_prop = agent_out["recommended_properties"][0] if agent_out["recommended_properties"] else None
+        db_manager.followups.insert_one(
+            {
+                "followup_id": f"FUP-{uuid.uuid4().hex[:8].upper()}",
+                "lead_id": lead_id,
+                "customer_name": final_req.customer_name,
+                "phone_number": final_req.contact_number,
+                "property_id": top_prop.property_id if top_prop else final_req.introduced_property_id or None,
+                "property_name": top_prop.property_name if top_prop else final_req.selected_property_name or None,
+                "task_type": "Site Visit",
+                "scheduled_at": final_req.preferred_site_visit or f"{final_req.visit_date} at {final_req.visit_time}",
+                "notes": "Booked via PropVoice AI Voice Assistant",
+                "status": "Pending",
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+        site_visit_booked = True
+
     updated_history = history + [
         ChatMessage(role="customer", content=payload.message, timestamp=now),
         ChatMessage(role="assistant", content=agent_out["reply"], timestamp=now),

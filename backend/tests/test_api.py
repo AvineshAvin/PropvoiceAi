@@ -337,4 +337,70 @@ def test_budget_and_city_regression_scripts():
     d_contact = r_contact.json()
     assert d_contact["extracted_requirements"]["customer_name"] == "Ivines"
     assert d_contact["extracted_requirements"]["contact_number"] == "+91 6383951227"
+    assert "63839 51227" in d_contact["reply"]
     assert "visit" in d_contact["reply"].lower()
+
+
+def test_end_to_end_sequential_booking_flow():
+    # Stage 1: Property match introduced ONCE
+    t1 = client.post(
+        "/api/agent/chat",
+        json={"message": "I want to rent a 2 BHK in Bangalore around 50000"},
+    )
+    assert t1.status_code == 200
+    d1 = t1.json()
+    cid = d1["conversation_id"]
+    assert "indiranagar urban lofts" in d1["reply"].lower()
+    assert d1["extracted_requirements"]["introduced_property_id"]
+
+    # Stage 2 -> 3: Name & spoken phone captured, confirmed aloud, property pitch NOT repeated
+    t2 = client.post(
+        "/api/agent/chat",
+        json={
+            "conversation_id": cid,
+            "message": "All right yes my name is Avinish and phone number is six three eight three nine five one two two seven",
+        },
+    )
+    assert t2.status_code == 200
+    d2 = t2.json()
+    assert d2["extracted_requirements"]["customer_name"] == "Avinish"
+    assert d2["extracted_requirements"]["contact_number"] == "+91 6383951227"
+    assert "avinish" in d2["reply"].lower()
+    assert "63839 51227" in d2["reply"]
+    assert "i found a great match" not in d2["reply"].lower()
+    assert "day and time" in d2["reply"].lower()
+
+    # Stage 3 (day only): "Schedule for tomorrow" -> saves date, asks for time
+    t3 = client.post(
+        "/api/agent/chat",
+        json={"conversation_id": cid, "message": "Schedule for tomorrow"},
+    )
+    assert t3.status_code == 200
+    d3 = t3.json()
+    assert d3["extracted_requirements"]["visit_date"] == "Tomorrow"
+    assert d3["extracted_requirements"]["visit_time"] == ""
+    assert "time" in d3["reply"].lower()
+    assert "i found a great match" not in d3["reply"].lower()
+
+    # Stage 4: Time given -> full booking confirmation & wrap-up
+    t4 = client.post(
+        "/api/agent/chat",
+        json={"conversation_id": cid, "message": "11 AM"},
+    )
+    assert t4.status_code == 200
+    d4 = t4.json()
+    assert d4["extracted_requirements"]["visit_time"] == "11 AM"
+    assert d4["extracted_requirements"]["current_stage"] == "booking_confirmed"
+    assert "avinish" in d4["reply"].lower()
+    assert "63839 51227" in d4["reply"]
+    assert "tomorrow" in d4["reply"].lower()
+    assert "11 am" in d4["reply"].lower()
+    assert "confirmed" in d4["reply"].lower()
+
+    # Polite wrap-up
+    t5 = client.post(
+        "/api/agent/chat",
+        json={"conversation_id": cid, "message": "No thank you"},
+    )
+    assert t5.status_code == 200
+    assert "welcome" in t5.json()["reply"].lower()
